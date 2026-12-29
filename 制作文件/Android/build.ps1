@@ -1,4 +1,10 @@
-param([string]$Sdk = "C:\dev\android-sdk")
+param(
+    [string]$Sdk = "C:\dev\android-sdk",
+    [string]$Keystore = "$env:USERPROFILE\.tingpu-release\tingpu-release.p12",
+    [string]$Alias = "tingpu",
+    [string]$PasswordFile = "$env:USERPROFILE\.tingpu-release\keystore.pass",
+    [switch]$TemporaryKey
+)
 $ErrorActionPreference="Stop"
 $homePath=(Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $workDir=Join-Path $homePath 'work'
@@ -13,14 +19,19 @@ function Assert-InkBuild {
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Push-Location -LiteralPath $stage
 try {
+    foreach ($dir in 'res','gen','src','classes','dex') {
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+    foreach ($f in 'resources.zip','base.apk','aligned.apk','program.jar','classes.dex','Tingpu.apk') {
+        if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+    }
     New-Item -ItemType Directory -Path 'res','res\drawable-nodpi','res\raw','gen','src','classes','dex' -Force | Out-Null
     Copy-Item -Path "$PSScriptRoot\res\*" -Destination 'res' -Recurse -Force
     Copy-Item -Path "$PSScriptRoot\src\*.java" -Destination 'src' -Force
     Copy-Item -LiteralPath "$PSScriptRoot\AndroidManifest.xml" -Destination 'AndroidManifest.xml' -Force
     Copy-Item -Path "$deliver\02_FindX8Ultra_*.mp4" -Destination 'res\raw\river.mp4' -Force
-    foreach ($name in 'depth.png','icon.png','thumb.jpg','still.jpg') {
-        $asset=Join-Path $workDir $name
-        if (!(Test-Path -LiteralPath $asset)) { $asset=Join-Path "$PSScriptRoot\art" $name }
+    foreach ($name in 'depth.png','matte.png','mist.jpg','icon.png','thumb.jpg','still.jpg') {
+        $asset=Join-Path "$PSScriptRoot\art" $name
         Copy-Item -LiteralPath $asset -Destination 'res\drawable-nodpi' -Force
     }
     & "$tools\aapt2.exe" compile --dir res -o resources.zip
@@ -39,19 +50,29 @@ try {
     Assert-InkBuild
     & "$tools\zipalign.exe" -f -p 4 base.apk aligned.apk
     Assert-InkBuild
-    # A one-build local test signature. Never use a production or personal key.
-    $env:INK_TEST_PASSWORD=[Guid]::NewGuid().ToString('N')
-    $store="ink-$([Guid]::NewGuid().ToString('N')).p12"
+
+    $usePersistent = (!$TemporaryKey) -and (Test-Path -LiteralPath $Keystore) -and ($env:TINGPU_STORE_PASS -or (Test-Path -LiteralPath $PasswordFile))
+    $tempStore = $null
     try {
-        & keytool -genkeypair -noprompt -storetype PKCS12 -keystore $store -alias preview -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=Ink Falls Local Preview" -storepass:env INK_TEST_PASSWORD
-        Assert-InkBuild
-        & "$tools\apksigner.bat" sign --ks $store --ks-pass env:INK_TEST_PASSWORD --v4-signing-enabled false --out Tingpu.apk aligned.apk
-        Assert-InkBuild
+        if ($usePersistent) {
+            $env:INK_SIGN_PASS = if ($env:TINGPU_STORE_PASS) { $env:TINGPU_STORE_PASS } else { (Get-Content -Raw -LiteralPath $PasswordFile).Trim() }
+            Write-Host "Signing with persistent release keystore: $Keystore (alias: $Alias)"
+            & "$tools\apksigner.bat" sign --ks $Keystore --ks-key-alias $Alias --ks-pass env:INK_SIGN_PASS --v4-signing-enabled false --out Tingpu.apk aligned.apk
+            Assert-InkBuild
+        } else {
+            Write-Warning "Persistent keystore not found; signing with a disposable local test key (cannot overwrite release installs)."
+            $env:INK_SIGN_PASS=[Guid]::NewGuid().ToString('N')
+            $tempStore="ink-$([Guid]::NewGuid().ToString('N')).p12"
+            & keytool -genkeypair -noprompt -storetype PKCS12 -keystore $tempStore -alias preview -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=Ink Falls Local Preview" -storepass:env INK_SIGN_PASS
+            Assert-InkBuild
+            & "$tools\apksigner.bat" sign --ks $tempStore --ks-pass env:INK_SIGN_PASS --v4-signing-enabled false --out Tingpu.apk aligned.apk
+            Assert-InkBuild
+        }
     } finally {
-        if(Test-Path -LiteralPath $store) { Remove-Item -LiteralPath $store -Force }
-        Remove-Item -LiteralPath 'Env:\INK_TEST_PASSWORD' -ErrorAction SilentlyContinue
+        if ($tempStore -and (Test-Path -LiteralPath $tempStore)) { Remove-Item -LiteralPath $tempStore -Force }
+        Remove-Item -LiteralPath 'Env:\INK_SIGN_PASS' -ErrorAction SilentlyContinue
     }
-    & "$tools\apksigner.bat" verify --verbose Tingpu.apk
+    & "$tools\apksigner.bat" verify --verbose --print-certs Tingpu.apk
     Assert-InkBuild
     & "$tools\zipalign.exe" -c 4 Tingpu.apk
     Assert-InkBuild

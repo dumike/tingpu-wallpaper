@@ -6,6 +6,8 @@ import android.media.*;
 import android.os.*;
 import android.util.Log;
 import android.view.Surface;
+import android.view.Choreographer;
+import android.view.WindowManager;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -18,8 +20,12 @@ final class Scene implements SensorEventListener, SharedPreferences.OnSharedPref
     private final HandlerThread thread=new HandlerThread("Waterfall",android.os.Process.THREAD_PRIORITY_DISPLAY);
     private final Handler handler;
     private final SensorManager sensors;
-    private boolean tilt,origin;
-    private float baseX,baseZ,x,y;
+    private final Viewpoint view=new Viewpoint();
+    private boolean tilt,framePending,scheduled,dirty;
+    private int rotation;
+    private Choreographer clock;
+    private final Choreographer.FrameCallback vsync=this::draw;
+    private float drawnX,drawnY;
     private Painting painting;
     private MediaExtractor reader;
     private MediaCodec decoder;
@@ -41,10 +47,14 @@ final class Scene implements SensorEventListener, SharedPreferences.OnSharedPref
         try {
             if(stopped || !surface.isValid())return;
             painting=new Painting(app,surface);
+            if(stopped)return;
+            clock=Choreographer.getInstance();
+            rotation=screenRotation();
             pref.registerOnSharedPreferenceChangeListener(this);
             preference();
-            painting.draw(false,tilt,x,y);
-            painting.stream.setOnFrameAvailableListener(s->draw(),handler);
+            painting.draw(false,0,0);
+            if(stopped)return;
+            painting.stream.setOnFrameAvailableListener(s->{framePending=true;request();},handler);
             reader=new MediaExtractor();
             try(AssetFileDescriptor asset=app.getResources().openRawResourceFd(R.raw.river)){
                 reader.setDataSource(asset.getFileDescriptor(),asset.getStartOffset(),asset.getLength());
@@ -58,13 +68,47 @@ final class Scene implements SensorEventListener, SharedPreferences.OnSharedPref
             handler.post(run);
         }catch(Exception e){ Log.e(TAG,"Could not start video",e); endVideo(); }
     }
-    private void draw() {
+    // The decoder only supplies new images. Reproject the latest image at
+    // display vsync during motion, coalescing sensor, touch and offset events.
+    private void request(){
+        if(!scheduled && !stopped && clock!=null){
+            scheduled=true;
+            clock.postFrameCallback(vsync);
+        }
+    }
+    private void draw(long now) {
+        scheduled=false;
         if(stopped||painting==null)return;
-        try {painting.draw(true,tilt,x,y);}
+        try {
+            boolean moving=view.advance(now);
+            if(framePending||dirty||Math.abs(view.x-drawnX)+Math.abs(view.y-drawnY)>.0008f){
+                painting.draw(framePending,view.x,view.y);
+                framePending=dirty=false;
+                drawnX=view.x;drawnY=view.y;
+            }
+            if(moving)request();
+        }
         catch(RuntimeException e){if(!stopped)Log.e(TAG,"Drawing failed",e);endVideo();}
     }
+    private int screenRotation(){
+        return ((WindowManager)app.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRotation();
+    }
     void resize() {
-        if(!stopped)handler.post(()->{if(!stopped&&painting!=null)painting.resize();});
+        if(!stopped)handler.post(()->{
+            if(stopped||painting==null)return;
+            painting.resize();
+            int r=screenRotation();
+            if(rotation!=r){rotation=r;view.reset(r);}
+            dirty=true;request();
+        });
+    }
+    void page(float offset){
+        if(!stopped)handler.post(()->{view.page=offset;request();});
+    }
+    void drag(boolean active,float x,float y){
+        if(!stopped)handler.post(()->{
+            view.dragging=active;view.dragX=x;view.dragY=y;request();
+        });
     }
     private void pump(){
         if(stopped||decoder==null)return;
@@ -112,26 +156,37 @@ final class Scene implements SensorEventListener, SharedPreferences.OnSharedPref
         if(!stopped)handler.post(()->{ if(!stopped) preference(); });
     }
     private void preference(){
-        tilt=pref.getBoolean("tilt",true);
-        x=y=0;origin=false;
+        view.strength=pref.getBoolean("tilt",true) ? pref.getInt("strength",100)*.01f : 0f;
+        request();
+        boolean enabled=view.strength>0;
+        if(tilt==enabled)return;
+        tilt=enabled;
+        view.reset(rotation);
         if(sensors==null)return;
         sensors.unregisterListener(this);
         if(!tilt)return;
-        Sensor s=sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
-        if(s==null)s=sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-        if(s!=null)sensors.registerListener(this,s,33000,handler);
-        else tilt=false;
+        for(int type:new int[]{Sensor.TYPE_GAME_ROTATION_VECTOR,Sensor.TYPE_ROTATION_VECTOR,
+                               Sensor.TYPE_GRAVITY,Sensor.TYPE_ACCELEROMETER}){
+            Sensor s=sensors.getDefaultSensor(type);
+            if(s!=null && sensors.registerListener(this,s,SensorManager.SENSOR_DELAY_GAME,handler)){
+                Log.i(TAG,"Motion: "+s.getStringType());
+                break;
+            }
+        }
     }
-    private static float bound(float v){return Math.min(1f,Math.max(-1f,v));}
     @Override public void onSensorChanged(SensorEvent e){
         if(stopped||!tilt)return;
-        float gx=e.values[0],gz=e.values[2];
-        if(!origin){
-            if(gx*gx+gz*gz+e.values[1]*e.values[1]<20f)return;
-            baseX=gx;baseZ=gz;origin=true;
+        int type=e.sensor.getType();
+        if(type==Sensor.TYPE_GAME_ROTATION_VECTOR||type==Sensor.TYPE_ROTATION_VECTOR){
+            SensorManager.getQuaternionFromVector(view.pose,e.values);
+            view.accept(true);
+        }else{
+            float x=e.values[0],y=e.values[1],z=e.values[2];
+            if(x*x+y*y+z*z<20f)return;
+            view.pose[0]=0;view.pose[1]=x;view.pose[2]=y;view.pose[3]=z;
+            view.accept(false);
         }
-        x+=.18f*(bound((gx-baseX)*.30f)-x);
-        y+=.18f*(bound((gz-baseZ)*.25f)-y);
+        request();
     }
     @Override public void onAccuracyChanged(Sensor s,int v){}
     private void endVideo() {
@@ -141,17 +196,23 @@ final class Scene implements SensorEventListener, SharedPreferences.OnSharedPref
         }
         if(reader!=null){reader.release();reader=null;}
     }
-    void close(){
+    void close(){close(null);}
+    void close(Runnable released){
         if(stopped)return;
         stopped=true;
         CountDownLatch done=new CountDownLatch(1);
         handler.postAtFrontOfQueue(()->{
             try {
                 pref.unregisterOnSharedPreferenceChangeListener(this);
+                if(clock!=null)clock.removeFrameCallback(vsync);
                 if(sensors!=null)sensors.unregisterListener(this);
                 endVideo();
                 if(painting!=null)painting.close();
-            } finally {thread.quit();done.countDown();}
+            } finally {
+                thread.quit();
+                done.countDown();
+                if(released!=null)released.run();
+            }
         });
         try{done.await(600,TimeUnit.MILLISECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();}
     }

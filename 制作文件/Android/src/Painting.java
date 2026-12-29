@@ -15,7 +15,7 @@ final class Painting {
     private final EGLContext context;
     private final EGLSurface window;
     private final FloatBuffer vertices;
-    private final int[] textures=new int[3];
+    private final int[] textures=new int[5];
     private final float[] matrix=new float[16];
     final SurfaceTexture stream;
     final Surface output;
@@ -29,13 +29,23 @@ final class Painting {
     private static final String FRAG =
         "#extension GL_OES_EGL_image_external : require\n"+
         "precision highp float; varying vec2 uv; uniform samplerExternalOES film;"+
-        "uniform sampler2D depthMap, poster; uniform mat4 transform;"+
-        "uniform vec2 tilt; uniform bool video;"+
-        "void main(){float z=texture2D(depthMap,uv).r;"+
-        "vec2 pos=uv+tilt*(z-.30)*vec2(.022,.008);"+
-        "vec2 screen=(transform*vec4(pos.x,1.-pos.y,0.,1.)).xy;"+
-        "vec3 col=video?texture2D(film,screen).rgb:texture2D(poster,pos).rgb;"+
-        "gl_FragColor=vec4(col,1.);}";
+        "uniform sampler2D depthMap, poster, matte, mist; uniform mat4 transform;"+
+        "uniform vec2 tilt,fit; uniform bool video;"+
+        "vec3 sampleFrame(vec2 p){"+
+        "  vec2 st=(transform*vec4(p.x,1.-p.y,0.,1.)).xy;"+
+        "  return video?texture2D(film,st).rgb:texture2D(poster,p).rgb;"+
+        "}"+
+        "void main(){"+
+        "  const float zero=112./255.;"+
+        "  vec2 stepUV=tilt*fit*vec2(.05,.03);"+
+        "  vec2 nearUV=uv-stepUV*(1.-zero);"+
+        "  vec2 farUV=uv+stepUV*zero*(1.-texture2D(depthMap,uv).r);"+
+        "  vec3 front=sampleFrame(nearUV);"+
+        "  vec2 key=texture2D(matte,nearUV).rg;"+
+        "  float a=max(key.r,key.g*(1.-smoothstep(42./255.,125./255.,front.g)));"+
+        "  float cover=texture2D(matte,farUV).b;"+
+        "  vec3 back=mix(sampleFrame(farUV),texture2D(mist,farUV).rgb,cover);"+
+        "  gl_FragColor=vec4(mix(back,front,a),1.);}";
     private static int shader(int type,String body) {
         int id=glCreateShader(type);
         glShaderSource(id,body);glCompileShader(id);
@@ -82,8 +92,9 @@ final class Painting {
         vertices.put(new float[]{-1,-1,1,-1,-1,1,1,1}).position(0);
         int a=glGetAttribLocation(program,"point");
         glVertexAttribPointer(a,2,GL_FLOAT,false,0,vertices);glEnableVertexAttribArray(a);
-        glGenTextures(3,textures,0);
+        glGenTextures(textures.length,textures,0);
         bitmap(app,R.drawable.depth,1);bitmap(app,R.drawable.still,2);
+        bitmap(app,R.drawable.matte,3);bitmap(app,R.drawable.mist,4);
         setTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textures[0],0);
         stream=new SurfaceTexture(textures[0]);
         stream.setDefaultBufferSize(1440,3168);
@@ -91,6 +102,8 @@ final class Painting {
         glUniform1i(glGetUniformLocation(program,"film"),0);
         glUniform1i(glGetUniformLocation(program,"depthMap"),1);
         glUniform1i(glGetUniformLocation(program,"poster"),2);
+        glUniform1i(glGetUniformLocation(program,"matte"),3);
+        glUniform1i(glGetUniformLocation(program,"mist"),4);
         uVideo=glGetUniformLocation(program,"video");
         uTilt=glGetUniformLocation(program,"tilt");
         uFit=glGetUniformLocation(program,"fit");
@@ -105,16 +118,18 @@ final class Painting {
         w=Math.max(1,a[0]);h=Math.max(1,a[1]);
         glViewport(0,0,w,h);
     }
-    void draw(boolean update,boolean enabled,float x,float y) {
+    void draw(boolean update,float x,float y) {
         if(update){
             stream.updateTexImage();
             stream.getTransformMatrix(matrix);
             ready=true;
         }
         float ratio=(w*3168f)/(h*1440f);
-        float scale=enabled?.966f:1f;
+        // Fixed framing even at zero intensity. At maximum excursion the
+        // nearest UV is .03 - .94 * .05 * (143/255) > 0.0036 from the edge.
+        float scale=.94f;
         glUniform2f(uFit,scale*Math.min(1f,ratio),scale*Math.min(1f,1f/ratio));
-        glUniform2f(uTilt,enabled?x:0f,enabled?y:0f);
+        glUniform2f(uTilt,x,y);
         glUniform1i(uVideo,ready?1:0);
         glUniformMatrix4fv(uMatrix,1,false,matrix,0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
@@ -123,7 +138,7 @@ final class Painting {
     void close() {
         stream.setOnFrameAvailableListener(null);
         output.release();stream.release();
-        glDeleteTextures(3,textures,0);
+        glDeleteTextures(textures.length,textures,0);
         glDeleteProgram(program);
         eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
         eglDestroySurface(display,window);eglDestroyContext(display,context);

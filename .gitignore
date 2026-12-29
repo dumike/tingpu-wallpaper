@@ -6,3 +6,9 @@ work/
 听瀑-FindX8Ultra.zip
 *.tmp
 __pycache__/
+*.p12
+*.jks
+*.keystore
+*.pass
+*.key
+keystore.*
