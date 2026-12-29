@@ -1,4 +1,4 @@
-"""Two independent samples of the 03 loop. Coordinates below are on its 720x1280 grid."""
+"""Three independently sampled layers of the 03 loop. Coordinates below are on its 720x1280 grid."""
 from pathlib import Path
 import subprocess
 import cv2 as cv
@@ -6,9 +6,11 @@ import numpy as np
 
 ART = Path("制作文件/Android/art")
 SIZE = (1440, 3168)
-ZERO = 112 / 255
+# build.ps1 already packages the Android res tree, including this new plate.
+VALLEY = ART.parent/'res/drawable-nodpi/valley.jpg'
 FIT = .94
-TRAVEL = np.float32([.05, .03])
+NEAR = np.float32([.0295, .017])
+FAR = np.float32([.0285, .0175])
 
 
 def frames(ff, path, count):
@@ -34,26 +36,75 @@ def byte(a):
 
 
 def mountain_depth():
-    # Place transitions in cloud banks. The distant ridges and both buildings
-    # sit on broad rigid plateaus. No silhouette is warped by its own depth.
-    d = np.zeros((1280, 720), np.float32)
-    def ridge(z, points, sigma):
+    # Rear layer only. Maximum travel includes the visible ridges down to
+    # the left-hand valley, not just the blank sky. Put transitions in mist.
+    d = np.ones((1280, 720), np.float32)
+    def ridge(travel, points, sigma):
         m = np.zeros_like(d)
         cv.fillPoly(m, [np.int32(points)], 1.)
-        np.maximum(d, z*cv.GaussianBlur(m, (0,0), sigma), out=d)
-    ridge(.09, [(0,232),(67,202),(164,242),(250,274),(362,217),(405,147),(534,95),
-                (568,0),(720,0),(720,700),(0,700)], 11)
-    ridge(.19, [(0,375),(116,370),(209,289),(324,245),(380,255),(414,163),(501,129),
-                (587,164),(719,60),(719,804),(0,805)], 12)
-    ridge(.30, [(0,443),(74,444),(155,516),(206,517),(243,456),(284,383),(327,319),
-                (401,317),(452,368),(484,455),(560,465),(655,424),(719,350),(719,861),(0,860)], 13)
-    ridge(.365, [(0,498),(102,530),(193,599),(272,550),(350,490),(506,525),(620,497),
-                 (719,423),(719,1040),(0,1040)], 16)
-    ridge(ZERO, [(0,855),(202,827),(295,683),(328,609),(365,555),(422,535),(543,545),
-                 (618,501),(719,473),(719,1279),(0,1279)], 12)
-    # Keep the outline, roof finials and windows of the main pavilion fixed.
-    d[d > ZERO-.001] = ZERO
+        m = cv.GaussianBlur(m, (0,0), sigma)
+        np.minimum(d, 1-(1-travel)*ramp((m-.04)/.92), out=d)
+    # The right waterfall and its cliff move together, even behind the pine.
+    ridge(.745, [(385,214),(419,168),(470,125),(562,130),(620,119),(720,73),
+                 (720,1280),(0,1280),(0,412),(136,455),(262,428),(383,312)], 13)
+    # Keep the small cascade and projecting branches beside the upper
+    # pavilion on its plateau. Transition in the mist to their left.
+    ridge(.49, [(220,341),(257,302),(299,290),(400,297),(436,349),(444,455),
+                (424,548),(314,630),(216,723),(173,736),(190,535),
+                (195,455),(206,374)], 18)
     return d
+
+
+def middle_mask(src):
+    # Trace the artwork at 4K. Color keys are confined to a narrow trimap;
+    # solid regions preserve the light roof highlights and open windows.
+    g = src[:,:,1].astype(np.float32)
+    def zone(points, sigma=1.0):
+        mask = np.zeros_like(g)
+        cv.fillPoly(mask,[np.int32(np.array(points)*3)],1.)
+        return cv.GaussianBlur(mask,(0,0),sigma)
+    def ink(points, dark, light, sigma=2.):
+        return zone(points,sigma)*(1-ramp((g-dark)/(light-dark)))
+
+    # Two roof tiers, finials, the railing, and the projecting right eave.
+    roof = ink([(356,646),(389,643),(395,628),(373,611),(375,597),
+                (411,595),(439,569),(510,570),(531,594),(576,596),
+                (573,612),(541,628),(545,636),(575,628),(580,671),
+                (489,708),(374,704),(367,665),(357,660)], 46,101)
+    house = zone([(389,693),(390,666),(369,655),(388,655),(401,650),
+                  (402,644),(413,644),(413,621),(391,615),(411,609),
+                  (424,604),(434,596),(441,586),(502,586),(516,600),
+                  (535,609),(556,612),(551,618),(534,625),(534,643),
+                  (563,644),(566,681),(552,703),(400,746),(375,708)], 1.2)
+    house = np.maximum(house,zone([(408,612),(428,604),(441,582),(457,586),
+                                    (501,586),(521,602),(552,612),(538,616),
+                                    (443,613),(417,617)],1.3))
+    # Leave the gaps between the needles open to the falling water.
+    pine = ink([(566,560),(588,542),(600,527),(630,524),(651,532),
+                (663,548),(661,625),(610,639),(566,643),(535,636),
+                (541,621),(565,611),(554,591),(575,576),(565,574)], 69,145, 4)
+    # Suppress the grey valley in the spaces between the branches.
+    local = cv.dilate(g, np.ones((63,63),np.uint8))
+    pine *= ramp((local-g-7)/39)
+    # Mountaintop on the right and its receding, fog-softened lower contours.
+    cliff = zone([(720,394),(684,428),(672,478),(665,534),(644,562),
+                  (618,597),(592,637),(562,645),(551,678),(441,702),
+                  (389,698),(358,728),(336,774),(314,804),(306,874),
+                  (343,913),(420,945),(490,922),(508,1000),
+                  (552,1052),(720,1060)],18)
+    # Below the cliff the edge disappears into broad banks of spray.
+    low = zone([(310,723),(720,734),(720,1280),(511,1280),(461,980),
+                (428,936),(360,903),(308,863)], 72)
+    y = np.arange(len(g),dtype=np.float32)[:,None]/3
+    cliff += (low-cliff)*ramp((y-812)/82)
+    wall = ink([(375,690),(417,686),(433,871),(400,906),(351,917),
+                (295,878),(302,824),(291,784),(309,766),(320,743),
+                (344,735),(341,716),(366,713)], 91,162, 7)
+    branches = ink([(305,714),(315,693),(362,674),(385,680),(393,723),
+                    (346,729),(318,718)],79,154,5)
+    maple = ink([(268,790),(288,756),(339,747),(347,804),(284,813)],
+                86,148, 6)
+    return np.maximum.reduce([roof,house,pine,cliff,wall,branches,maple])
 
 
 def silhouettes(src):
@@ -123,50 +174,92 @@ def cloud_plate(src, mask):
     return np.clip(fill+wash*m[:,:,None]*.68,0,255).astype(np.uint8)
 
 
+def valley_plate(src, occluders):
+    # Continue real rock and spray behind the crown from the waterfall above.
+    # Keep the falling red leaves outside this sample. Fade it into the same
+    # patch of mist that is exposed along the two eaves.
+    image = cv.resize(src,(720,1280),interpolation=cv.INTER_AREA).astype(np.float32)
+    fill = cloud_plate(src,cv.dilate(occluders,np.ones((17,17),np.uint8)))
+    fill = cv.GaussianBlur(fill.astype(np.float32),(0,0),4)
+    y,x = np.indices((1280,720),np.float32)
+    plume = ramp((y-497)/36)*ramp((599-y)/55)*ramp((x-546)/28)*ramp((678-x)/30)
+    patch = image[414:530,540:690]
+    streaks = patch-cv.GaussianBlur(patch,(0,0),10)
+    fill[487:603,540:690] += streaks*(.62*plume[487:603,540:690,None])
+    # Continue variations of the cliff behind the roof into soft spray.
+    cloud = image[245:409,45:234]
+    texture = np.clip(cloud-cv.GaussianBlur(cloud,(0,0),6),-13,13)
+    blend = ramp((y-495)/38)*ramp((927-y)/44)*ramp((x-258)/45)
+    grain = cv.resize(texture,(462,432),interpolation=cv.INTER_CUBIC)
+    fill[495:927,258:720] += grain*blend[495:927,258:720,None]*.86
+    return np.clip(fill,0,255).astype(np.uint8)
+
+
+def guard(mask):
+    # Cover edge contamination and the footprint of the resampling filter.
+    m = cv.dilate(mask, np.ones((17,17),np.uint8))
+    return cv.GaussianBlur(np.minimum(1,m*8), (0,0), 3)
+
+
 def prepare(src, crop, save):
     depth = mountain_depth()
     fixed, moving = silhouettes(src)
     a = alpha(src[:,:,1], fixed, moving)
-    # Clear the entire moving envelope, plus an antialiasing guard band.
-    cover = cv.dilate(np.maximum(fixed, moving), np.ones((17,17),np.uint8))
-    cover = cv.GaussianBlur(np.minimum(1, cover*8), (0,0), 3)
+    cover = guard(np.maximum(fixed,moving))
     plate = cloud_plate(src, cv.dilate(a, np.ones((11,11),np.uint8)))
-    ref = cv.resize(depth,(2160,3840))*(1-a)+a
+    middle = middle_mask(src)
+    # Clear the roof and the pines from the rear image too. Never leave
+    # either silhouette baked into a layer that moves behind it.
+    # Feather only outside the opaque occluder. Blurring the cutout itself
+    # leaves a second roof or a dark pine silhouette in the displaced water.
+    dist = cv.distanceTransform((middle<.11).astype(np.uint8),cv.DIST_L2,5)
+    hidden = 1-ramp((dist-5)/51)
+    valley = valley_plate(src,np.maximum(a,middle))
+    zero = FAR[0]/(FAR[0]+NEAR[0])
+    ref = zero*(1-cv.resize(depth,(2160,3840))*(1-middle))
+    ref = ref*(1-a)+a
     save(Path('制作文件/depth_source.png'), byte(cv.resize(ref,(720,1280),interpolation=cv.INTER_AREA)))
     save(Path('制作文件/FindX8Ultra_depth.png'), byte(crop(ref)))
-    # RGB = fixed alpha, live key region, replacement coverage. Separate
-    # underlying depth keeps the old silhouette out of the background lookup.
-    matte = cv.merge([crop(byte(m)) for m in (cover,moving,fixed)])
-    save(ART/'matte.png', matte)
-    save(ART/'depth.png', byte(cv.resize(depth[:,77:659], (720,1584))/ZERO))
-    save(ART/'mist.jpg', cv.resize(plate[:,77:659],(720,1584),interpolation=cv.INTER_CUBIC),
-         [cv.IMWRITE_JPEG_QUALITY,96])
+    # RGB in matte = static front, moving key, front removal.
+    # RGB in depth = rear travel, middle opacity, middle removal.
+    save(ART/'matte.png',cv.merge([crop(byte(m)) for m in (cover,moving,fixed)]))
+    save(ART/'depth.png',cv.merge([crop(byte(hidden)),crop(byte(middle)),
+                                   byte(cv.resize(depth[:,77:659], SIZE))]))
+    VALLEY.parent.mkdir(parents=True,exist_ok=True)
+    for path, image in [(ART/'mist.jpg',plate),(VALLEY,valley)]:
+        save(path,cv.resize(image[:,77:659],(720,1584),interpolation=cv.INTER_CUBIC),
+             [cv.IMWRITE_JPEG_QUALITY,96])
 
 
 def renderer():
-    def read(name):
-        img = cv.imdecode(np.frombuffer((ART/name).read_bytes(),np.uint8),cv.IMREAD_UNCHANGED)
+    def read(path):
+        img = cv.imdecode(np.frombuffer(path.read_bytes(),np.uint8),cv.IMREAD_UNCHANGED)
         return cv.resize(img, SIZE)
-    plate = read('mist.jpg')
-    cover,moving,fixed = cv.split(read('matte.png').astype(np.float32)/255)
-    d = (read('depth.png').astype(np.float32)/255-1)*ZERO
+    plate, valley = read(ART/'mist.jpg'), read(VALLEY)
+    cover,moving,fixed = cv.split(read(ART/'matte.png').astype(np.float32)/255)
+    hidden,mid,travel = cv.split(read(ART/'depth.png').astype(np.float32)/255)
     w,h = SIZE
     yy,xx = np.indices((h,w),np.float32)
     x = (xx+.5-w/2)*FIT+w/2-.5
     y = (yy+.5-h/2)*FIT+h/2-.5
-    z = cv.remap(d,x,y,cv.INTER_LINEAR)
-    def render(frame, tx, ty):
-        dx,dy = TRAVEL*SIZE*FIT*(tx,ty)
-        # Independent rigid front sample. The valley moves in the opposite
-        # direction with respect to the stationary pavilion, never the front.
-        fx,fy = x-np.float32(dx*(1-ZERO)), y-np.float32(dy*(1-ZERO))
-        bx,by = x-z*np.float32(dx), y-z*np.float32(dy)
+    z = cv.remap(travel,x,y,cv.INTER_LINEAR)
+    opacity = cv.remap(mid,x,y,cv.INTER_LINEAR)
+    def render(frame,tx,ty):
+        motion = np.float32(SIZE)*FIT*(tx,ty)
+        dx,dy = np.float32(NEAR*motion)
+        sx,sy = np.float32(FAR*motion)
+        fx,fy = x-dx,y-dy
+        bx,by = x+sx*z,y+sy*z
         for coord,limit in [(fx,w),(fy,h),(bx,w),(by,h)]:
             assert coord.min()>=2 and coord.max()<=limit-3
-        background = cv.blendLinear(frame,plate,1-cover,cover)
-        bg = cv.remap(background,bx,by,cv.INTER_CUBIC)
+        # Three samples. Middle uses the unshifted camera, never a displaced
+        # depth lookup. Fill each occlusion before moving the layer behind it.
+        clean = cv.blendLinear(frame,plate,1-cover,cover)
+        rear = cv.blendLinear(clean,valley,1-hidden,hidden)
+        bg = cv.remap(rear,bx,by,cv.INTER_CUBIC)
+        middle = cv.remap(clean,x,y,cv.INTER_CUBIC)
+        scene = cv.blendLinear(bg,middle,1-opacity,opacity)
         fg = cv.remap(frame,fx,fy,cv.INTER_CUBIC)
-        matte = alpha(frame[:,:,1],fixed,moving)
-        a = cv.remap(matte,fx,fy,cv.INTER_LINEAR)
-        return cv.blendLinear(bg,fg,1-a,a)
+        a = cv.remap(alpha(frame[:,:,1],fixed,moving),fx,fy,cv.INTER_LINEAR)
+        return cv.blendLinear(scene,fg,1-a,a)
     return render

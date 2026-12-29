@@ -15,7 +15,7 @@ final class Painting {
     private final EGLContext context;
     private final EGLSurface window;
     private final FloatBuffer vertices;
-    private final int[] textures=new int[5];
+    private final int[] textures=new int[6];
     private final float[] matrix=new float[16];
     final SurfaceTexture stream;
     final Surface output;
@@ -29,23 +29,27 @@ final class Painting {
     private static final String FRAG =
         "#extension GL_OES_EGL_image_external : require\n"+
         "precision highp float; varying vec2 uv; uniform samplerExternalOES film;"+
-        "uniform sampler2D depthMap, poster, matte, mist; uniform mat4 transform;"+
+        "uniform sampler2D depthMap, poster, matte, mist, valley; uniform mat4 transform;"+
         "uniform vec2 tilt,fit; uniform bool video;"+
         "vec3 sampleFrame(vec2 p){"+
         "  vec2 st=(transform*vec4(p.x,1.-p.y,0.,1.)).xy;"+
         "  return video?texture2D(film,st).rgb:texture2D(poster,p).rgb;"+
         "}"+
+        "vec3 withoutFront(vec2 p){"+
+        "  return mix(sampleFrame(p),texture2D(mist,p).rgb,texture2D(matte,p).b);"+
+        "}"+
         "void main(){"+
-        "  const float zero=112./255.;"+
-        "  vec2 stepUV=tilt*fit*vec2(.05,.03);"+
-        "  vec2 nearUV=uv-stepUV*(1.-zero);"+
-        "  vec2 farUV=uv+stepUV*zero*(1.-texture2D(depthMap,uv).r);"+
+        // depthMap.r = rear motion, .g = pavilion/pines, .b = rear fill mask.
+        // Sample the replacement mask at the displaced position, not at uv.
+        "  vec2 layers=texture2D(depthMap,uv).rg;"+
+        "  vec2 nearUV=uv-tilt*fit*vec2(.0295,.017);"+
+        "  vec2 farUV=uv+tilt*fit*vec2(.0285,.0175)*layers.r;"+
+        "  vec3 back=mix(withoutFront(farUV),texture2D(valley,farUV).rgb,texture2D(depthMap,farUV).b);"+
+        "  vec3 scene=mix(back,withoutFront(uv),layers.g);"+
         "  vec3 front=sampleFrame(nearUV);"+
         "  vec2 key=texture2D(matte,nearUV).rg;"+
         "  float a=max(key.r,key.g*(1.-smoothstep(42./255.,125./255.,front.g)));"+
-        "  float cover=texture2D(matte,farUV).b;"+
-        "  vec3 back=mix(sampleFrame(farUV),texture2D(mist,farUV).rgb,cover);"+
-        "  gl_FragColor=vec4(mix(back,front,a),1.);}";
+        "  gl_FragColor=vec4(mix(scene,front,a),1.);}";
     private static int shader(int type,String body) {
         int id=glCreateShader(type);
         glShaderSource(id,body);glCompileShader(id);
@@ -95,6 +99,7 @@ final class Painting {
         glGenTextures(textures.length,textures,0);
         bitmap(app,R.drawable.depth,1);bitmap(app,R.drawable.still,2);
         bitmap(app,R.drawable.matte,3);bitmap(app,R.drawable.mist,4);
+        bitmap(app,R.drawable.valley,5);
         setTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textures[0],0);
         stream=new SurfaceTexture(textures[0]);
         stream.setDefaultBufferSize(1440,3168);
@@ -104,6 +109,7 @@ final class Painting {
         glUniform1i(glGetUniformLocation(program,"poster"),2);
         glUniform1i(glGetUniformLocation(program,"matte"),3);
         glUniform1i(glGetUniformLocation(program,"mist"),4);
+        glUniform1i(glGetUniformLocation(program,"valley"),5);
         uVideo=glGetUniformLocation(program,"video");
         uTilt=glGetUniformLocation(program,"tilt");
         uFit=glGetUniformLocation(program,"fit");
@@ -126,7 +132,7 @@ final class Painting {
         }
         float ratio=(w*3168f)/(h*1440f);
         // Fixed framing even at zero intensity. At maximum excursion the
-        // nearest UV is .03 - .94 * .05 * (143/255) > 0.0036 from the edge.
+        // nearest UV is .03 - .94 * .0295 > .0022 from the edge.
         float scale=.94f;
         glUniform2f(uFit,scale*Math.min(1f,ratio),scale*Math.min(1f,1f/ratio));
         glUniform2f(uTilt,x,y);

@@ -3,8 +3,15 @@ import cv2 as cv
 import numpy as np
 import json, sys
 
-# Source coordinates of stationary features. Avoid animated cloth, fog and water.
-LANDMARKS={'far':(362,144,33,24),'pavilion':(451,626,44,40),'sword':(246,788,27,30),'rock':(302,914,22,13)}
+# Centers and half extents on the 720x1280 original. Track the visible left
+# ridge separately from the pale peaks, and the rock beside the falling water.
+LANDMARKS={
+    'far':(205,299,24,22), 'peaks':(362,144,33,24),
+    'waterfall_cliff':(501,278,29,40), 'upper':(357,352,37,17),
+    'pavilion':(451,626,44,40), 'eave':(422,618,20,13),
+    'pine':(605,548,21,20), 'wall':(390,735,32,30),
+    'sword':(246,788,27,30), 'rock':(285,904,16,9)
+}
 
 
 def fitpeak(row,i):
@@ -20,33 +27,56 @@ def compare(a,b,fit=.94):
         x,y=round((.5+(x-368)/582/fit)*W),round((.5+(y-640)/1280/fit)*H)
         r,s=round(r*W/582),round(s*H/1280)
         dx,dy=round(W*.066),round(H*.041)
-        boxes=[a[y-s:y+s,x-r:x+r],b[y-s-dy:y+s+dy,x-r-dx:x+r+dx]]
+        # The right pine's search window extends past the edge of the frame.
+        x0,y0=max(0,x-r-dx),max(0,y-s-dy)
+        boxes=[a[y-s:y+s,x-r:x+r],b[y0:y+s+dy,x0:x+r+dx]]
         img,search=[cv.cvtColor(p,cv.COLOR_BGR2GRAY) for p in boxes]
         score=cv.matchTemplate(search,img,cv.TM_CCOEFF_NORMED)
         _,peak,_,(u,v)=cv.minMaxLoc(score)
-        assert peak>.90 and 0<u<2*dx and 0<v<2*dy,(name,peak,u,v)
-        out[name]=[round(u+fitpeak(score[v],u)-dx,3),round(v+fitpeak(score[:,u],v)-dy,3),round(peak,5)]
-    out['relative']=np.round(np.subtract(out['sword'][:2],out['far'][:2]),3).tolist()
+        assert peak>.90 and 0<u<score.shape[1]-1 and 0<v<score.shape[0]-1,(name,peak,u,v)
+        out[name]=[round(x0+u+fitpeak(score[v],u)-(x-r),3),
+                   round(y0+v+fitpeak(score[:,u],v)-(y-s),3),round(peak,5)]
     return out
 
 
-def video(path,old):
+def measure_pair(a,b,axis):
+    matches=compare(a,b)
+    j='xy'.index(axis)
+    span=a.shape[1-j]
+    px={k:round((v[j]-matches['pavilion'][j])/2,4) for k,v in matches.items()}
+    return dict(matches=matches,one_side_px=px,
+                percent={k:round(v*100/span,4) for k,v in px.items()})
+
+
+def validate(table):
+    for axis,result in table.items():
+        raw,p=result['matches'],result['percent']
+        for fixed in ('pavilion','eave','wall','pine'):
+            assert max(map(abs,raw[fixed][:2]))<.5,(axis,fixed,raw[fixed])
+        assert np.max(np.abs(np.subtract(raw['sword'][:2],raw['rock'][:2])))<1
+        lo,hi,gap=(2.4,3.0,.4) if axis=='x' else (1.5,1.9,.25)
+        for far in ('far','peaks'):
+            assert lo<=-p[far]<=hi,(axis,far,p)
+            steps=[p[far],p['waterfall_cliff'],p['upper'],p['pavilion']]
+            assert np.min(np.diff(steps))>=gap,(axis,steps)
+        assert p['sword']>0 and (axis!='x' or 2.8<=p['sword']<=3.2),p
+
+
+def video(path):
     # Opposing orbit positions 72 frames apart have identical cloth motion.
-    ids=[0,72,36,108] if old else [54,126,90,18]
+    ids=[54,126,90,18]
     frames={}
     v=cv.VideoCapture(str(path))
     for i in range(144):
         ok,im=v.read()
-        assert ok
+        assert ok and im.shape==(3168,1440,3)
         if i in ids:frames[i]=im
     v.release()
     table={}
     for j,axis in enumerate(('x','y')):
         pair=ids[2*j:2*j+2]
-        result=compare(*[frames[i] for i in pair],fit=.988 if old else .94)
+        result=measure_pair(frames[pair[0]],frames[pair[1]],axis)
         result['frames']=pair
-        result['one_side_px']=round(abs(result['relative'][j])/2,3)
-        result['percent']=round(result['one_side_px']*100/[1440,3168][j],3)
         table[axis]=result
     return table
 
@@ -54,13 +84,10 @@ def video(path,old):
 if __name__=='__main__':
     root=Path(__file__).resolve().parents[1]
     if len(sys.argv)>1:
-        print('Previous 01',json.dumps(video(Path(sys.argv[1]),True),indent=2))
-    current=video(next((root/'成品').glob('01_*.mp4')),False)
+        print('Previous 01',json.dumps(video(Path(sys.argv[1])),indent=2))
+    current=video(next((root/'成品').glob('01_*.mp4')))
     print('Current 01',json.dumps(current,indent=2))
-    assert 4.5<=current['x']['percent']<=5.5 and 2.5<=current['y']['percent']<=3.5
-    for result in current.values():
-        assert max(map(abs,result['pavilion'][:2]))<.5
-        assert np.max(np.abs(np.subtract(result['sword'][:2],result['rock'][:2])))<1
+    validate(current)
 
     # The preview must contain two identical, independently decodable loops.
     cap=cv.VideoCapture(str(root/'连续两轮预览.mp4'))
