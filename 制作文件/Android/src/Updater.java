@@ -186,7 +186,22 @@ final class Updater {
     }
 
     static Release checkLatest(Context ctx) throws Exception {
-        HttpURLConnection conn = openGet(API_LATEST, currentVersionName(ctx), true);
+        String ver = currentVersionName(ctx);
+        Exception apiErr = null;
+        try {
+            return checkLatestViaApi(ver);
+        } catch (Exception e) {
+            apiErr = e;
+        }
+        try {
+            return checkLatestViaWeb(ver);
+        } catch (Exception webErr) {
+            throw apiErr != null ? apiErr : webErr;
+        }
+    }
+
+    static Release checkLatestViaApi(String currentVer) throws Exception {
+        HttpURLConnection conn = openGet(API_LATEST, currentVer, true);
         try {
             int code = conn.getResponseCode();
             if (code == 404) throw new IOException("GitHub 上尚未发布可用版本");
@@ -197,6 +212,71 @@ final class Updater {
         } finally {
             conn.disconnect();
         }
+    }
+
+    static String parseTagFromRedirect(String location) {
+        if (location == null || !isAllowedUrl(location)) return null;
+        String marker = "/releases/tag/";
+        int idx = location.indexOf(marker);
+        if (idx < 0) return null;
+        String rest = location.substring(idx + marker.length());
+        int cut = rest.length();
+        for (char sep : new char[]{'?', '#', '/'}) {
+            int p = rest.indexOf(sep);
+            if (p >= 0 && p < cut) cut = p;
+        }
+        String tag = rest.substring(0, cut).trim();
+        return tag.matches("[A-Za-z0-9._-]{1,48}") ? tag : null;
+    }
+
+    static Release checkLatestViaWeb(String currentVer) throws Exception {
+        HttpURLConnection conn = openGet(RELEASES_PAGE, currentVer, false);
+        String loc;
+        try {
+            int code = conn.getResponseCode();
+            if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) {
+                throw new IOException("无法获取最新版本页（HTTP " + code + "）");
+            }
+            loc = conn.getHeaderField("Location");
+            if (loc != null) loc = new URL(new URL(RELEASES_PAGE), loc).toString();
+        } finally {
+            conn.disconnect();
+        }
+        String tag = parseTagFromRedirect(loc);
+        if (tag == null) throw new IOException("未能从 GitHub 发布页解析版本号");
+        String apkUrl = "https://github.com/" + REPO + "/releases/download/" + tag + "/Tingpu.apk";
+        String shaUrl = "https://github.com/" + REPO + "/releases/download/" + tag + "/SHA256.txt";
+        String sha256 = null;
+        try {
+            String shaText = fetchTextFollowingRedirects(shaUrl, currentVer, 64 * 1024);
+            sha256 = extractSha256(null, shaText, "Tingpu.apk");
+        } catch (Exception ignored) {
+        }
+        return new Release(tag, normalizeVersion(tag),
+            "检测到 GitHub 最新版本 " + tag + "（已通过发布页直连获取）。",
+            loc, "Tingpu.apk", apkUrl, -1L, sha256);
+    }
+
+    private static String fetchTextFollowingRedirects(String startUrl, String currentVer, int maxBytes) throws IOException {
+        String currentUrl = startUrl;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            if (!isAllowedUrl(currentUrl)) throw new IOException("重定向目标不受信任");
+            HttpURLConnection conn = openGet(currentUrl, currentVer, false);
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) throw new IOException("重定向无效");
+                    currentUrl = new URL(new URL(currentUrl), loc).toString();
+                    continue;
+                }
+                if (code != 200) throw new IOException("HTTP " + code);
+                return readUtf8(conn.getInputStream(), maxBytes);
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new IOException("重定向次数过多");
     }
 
     static File downloadAndVerify(Context ctx, Release rel, Progress progress, AtomicBoolean cancelled) throws Exception {
