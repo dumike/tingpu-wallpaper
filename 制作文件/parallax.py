@@ -9,7 +9,7 @@ SIZE = (1440, 3168)
 VALLEY = ART.parent/'res/drawable-nodpi/valley.jpg'
 HORIZON = VALLEY.with_name('horizon.jpg')
 FIT = .90
-# One-sided travel as fractions of the viewport, measured from the fixed falls.
+# One-sided travel relative to the fixed distant hills and left waterfalls.
 PEAK = np.float32([.016, .008])
 MIDDLE = np.float32([.0325, .015])
 NEAR = np.float32([.0485, .0225])
@@ -65,10 +65,26 @@ def peak_mask(src):
                  (342,583),(285,606),(262,567),(274,502),(271,477),
                  (274,454),(283,438),(295,428),(301,400),(311,390),
                  (321,385),(321,376)], 2)
-    # A misty saddle on the right blends into the much taller, fixed cliff.
-    shoulder = zone([(350,365),(396,359),(421,381),(457,470),(454,515),
-                     (419,561),(388,602),(377,654),(315,695),(255,678),
-                     (254,559),(285,528),(305,413)], 22)
+    # Zone 1 continues all the way to the right. Keep the entire main falls
+    # inside the solid face, including the bright water against the dark rock.
+    ridge = zone([(377,369),(390,345),(391,334),(398,324),(401,305),
+                  (396,299),(397,278),(409,254),(414,241),(418,223),
+                  (426,203),(440,190),(460,183),(478,165),(497,154),
+                  (524,165),(541,163),(558,177),(578,187),(590,180),
+                  (604,176),(613,163),(621,161),(634,151),(652,135),
+                  (680,107),(720,77),(720,668),
+                  (424,667),(338,534),(328,402)], 3)
+    # Key the skyline only in a narrow band. Preserve the light gaps in the
+    # projecting pines without picking up the pale, more distant ridge.
+    crown = zone([(377,286),(389,251),(389,216),(409,198),(414,175),
+                  (441,174),(457,142),(481,131),(511,136),(521,140),
+                  (550,140),(562,156),(577,167),(592,166),(606,149),
+                  (627,140),(654,112),(667,149),(583,206),(475,199),
+                  (439,226),(425,267),(405,283),(405,306),(391,300)], 5)
+    crown *= ramp((sky-g-6)/36)
+    saddle = zone([(336,376),(389,356),(452,370),(591,342),(720,313),
+                   (720,667),(506,710),(378,656),(315,695),(255,678),
+                   (254,559),(285,528),(305,413)], 22)
     foot = zone([(277,510),(350,529),(353,677),(327,727),(270,761),
                  (222,746),(213,702),(221,660),(246,635),(255,597),
                  (255,551)], 10)
@@ -76,7 +92,7 @@ def peak_mask(src):
                   (231,555)],4)*(1-ramp((g-62)/50))
     y = np.arange(len(g),dtype=np.float32)[:,None]/3
     foot *= 1-ramp((y-675)/87)
-    return np.maximum.reduce([roof,house,pine,face,shoulder,foot,trees])
+    return np.maximum.reduce([roof,house,pine,face,ridge,crown,saddle,foot,trees])
 
 
 def middle_mask(src):
@@ -116,9 +132,11 @@ def middle_mask(src):
                   (389,698),(358,728),(336,774),(314,804),(306,874),
                   (343,913),(420,945),(490,922),(508,1000),
                   (552,1052),(720,1060)],18)
-    # Below the cliff the edge disappears into broad banks of spray.
-    low = zone([(310,723),(720,734),(720,1280),(511,1280),(461,980),
-                (428,936),(360,903),(308,863)], 72)
+    # Zone 2 includes the lower cascade, its banks and the projecting spur.
+    # Fade below the rocks in the mist, clear of the waterfall itself.
+    low = zone([(310,723),(720,734),(720,1045),(609,1033),(536,1048),
+                (468,1026),(415,1011),(438,955),(421,938),
+                (349,908),(308,863)], 45)
     y = np.arange(len(g),dtype=np.float32)[:,None]/3
     cliff += (low-cliff)*ramp((y-812)/82)
     wall = ink([(375,690),(417,686),(433,871),(400,906),(351,917),
@@ -172,7 +190,7 @@ def alpha(green, fixed, moving):
     return np.maximum(fixed, moving*(1-ramp((green.astype(np.float32)-42)/83)))
 
 
-def cloud_plate(src, mask):
+def cloud_plate(src, mask, cloud_bottom=352):
     # Normalized multiscale fill, using only clear background samples at each
     # scale. Fine ink-wash variation comes from a cloud patch in the same shot.
     m = cv.resize(mask, (720,1280), interpolation=cv.INTER_AREA)
@@ -192,7 +210,7 @@ def cloud_plate(src, mask):
     # the unoccluded samples as fixed boundary conditions.
     for _ in range(10):
         fill = np.where(clear[:,:,None] > 0, image, cv.GaussianBlur(fill,(0,0),4))
-    detail = image[278:352,58:181]
+    detail = image[278:cloud_bottom,58:181]
     detail = detail - cv.GaussianBlur(detail, (0,0), 9)
     patch = cv.resize(detail, (246,148), interpolation=cv.INTER_CUBIC)
     wash = cv.copyMakeBorder(patch, 0,1280-148,0,720-246,cv.BORDER_REFLECT_101)
@@ -204,13 +222,16 @@ def valley_plate(src, occluders):
     # Keep the falling red leaves outside this sample. Fade it into the same
     # patch of mist that is exposed along the two eaves.
     image = cv.resize(src,(720,1280),interpolation=cv.INTER_AREA).astype(np.float32)
-    fill = cloud_plate(src,cv.dilate(occluders,np.ones((17,17),np.uint8)))
+    # Stop above the small leaf at the bottom of the cloud sample. It would
+    # otherwise repeat in exposed mist on both large background plates.
+    fill = cloud_plate(src,cv.dilate(occluders,np.ones((17,17),np.uint8)),346)
     fill = cv.GaussianBlur(fill.astype(np.float32),(0,0),4)
     y,x = np.indices((1280,720),np.float32)
-    plume = ramp((y-497)/36)*ramp((599-y)/55)*ramp((x-546)/28)*ramp((678-x)/30)
-    patch = image[414:530,540:690]
-    streaks = patch-cv.GaussianBlur(patch,(0,0),10)
-    fill[487:603,540:690] += streaks*(.62*plume[487:603,540:690,None])
+    plume = ramp((y-493)/34)*ramp((605-y)/58)*ramp((x-544)/25)*ramp((660-x)/24)
+    # Follow the fall's slight leftward slope behind the moving right pine.
+    patch = image[396:508,550:666]
+    streaks = patch-cv.GaussianBlur(patch,(0,0),11)
+    fill[493:605,544:660] += streaks*(.82*plume[493:605,544:660,None])
     # Continue variations of the cliff behind the roof into soft spray.
     cloud = image[245:409,45:234]
     texture = np.clip(cloud-cv.GaussianBlur(cloud,(0,0),6),-13,13)
@@ -233,17 +254,21 @@ def removal(mask, feather):
 
 
 def horizon_plate(src, occluders):
-    # Continue the shaded ridge and the spray across the gap behind the
-    # upper pavilion. Both texture samples come from unoccluded areas of 03.
-    horizon = valley_plate(src,occluders)
+    # The fixed plate must contain neither the cliff nor its waterfall.
+    horizon = cloud_plate(src,cv.dilate(occluders,np.ones((17,17),np.uint8)),346)
     image = cv.resize(src,(720,1280),interpolation=cv.INTER_AREA).astype(np.float32)
+    # Extend distant ink-wash ridges behind the crown with texture sampled
+    # above the left valley, well away from the moving mountain.
+    distant = image[121:265,117:379]
+    ridge = cv.resize(distant-cv.GaussianBlur(distant,(0,0),17),(358,230))
+    y,x = np.indices((230,358),np.float32)
+    fade = ramp(x/36)*ramp((274-x)/79)*ramp(y/45)*ramp((230-y)/55)
+    patch = horizon[91:321,362:720]
+    patch[:] = np.clip(patch+ridge*fade[:,:,None]*.72,0,255)
     y,x = np.indices((430,311),np.float32)
     cloud = image[224:366,38:204]
     grain = cv.resize(cloud-cv.GaussianBlur(cloud,(0,0),8),(311,430))
-    shoulder = image[201:353,420:526]
-    rock = cv.resize(shoulder-cv.GaussianBlur(shoulder,(0,0),6),(311,430))
-    weight = ramp((x-64)/93)*ramp((285-y)/124)
-    detail = grain*.8+rock*(.62*weight[:,:,None])
+    detail = grain*.8
     patch = horizon[300:730,194:505]
     fade = ramp(x/30)*ramp((310-x)/30)*ramp(y/27)*ramp((429-y)/48)
     patch[:] = np.clip(patch+np.clip(detail,-18,18)*fade[:,:,None],0,255)

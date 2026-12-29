@@ -36,8 +36,8 @@ final class Painting {
         "  return video?texture2D(film,st).rgb:texture2D(poster,p).rgb;"+
         "}"+
         "void main(){"+
-        // Both waterfalls use the fixed video UV. Mask, fill and video of
-        // each moving layer share their own translated coordinates.
+        // The left falls stay fixed. The main falls share peakUV with the
+        // upper pavilion and the lower-right cascade uses midUV.
         "  vec2 stepUV=tilt*fit;"+
         "  vec2 peakUV=uv-stepUV*vec2(.016,.008);"+
         "  vec2 midUV=uv-stepUV*vec2(.0325,.015);"+
