@@ -1,0 +1,11 @@
+<resources>
+  <string name="name">听瀑</string>
+  <string name="summary">水墨剑客 · 连续播放与倾斜视差</string>
+  <style name="Interface" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowBackground">#12191e</item>
+    <item name="android:colorAccent">#c25a49</item>
+    <item name="android:windowLightStatusBar">true</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+  </style>
+</resources>

@@ -1,0 +1,8 @@
+work/
+成品/*.mp4
+成品/*.jpg
+成品/*.apk
+连续两轮预览.mp4
+听瀑-FindX8Ultra.zip
+*.tmp
+__pycache__/
