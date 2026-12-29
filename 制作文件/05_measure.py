@@ -3,15 +3,22 @@ import cv2 as cv
 import numpy as np
 import json, sys
 
-# Centers and half extents on the 720x1280 original. Track the visible left
-# ridge separately from the pale peaks, and the rock beside the falling water.
+# Layer, center and half extents on the original 720x1280 grid.
+# Use the lips of both falls for screenshots taken at different water phases.
 LANDMARKS={
-    'far':(205,299,24,22), 'peaks':(362,144,33,24),
-    'waterfall_cliff':(501,278,29,40), 'upper':(357,352,37,17),
-    'pavilion':(451,626,44,40), 'eave':(422,618,20,13),
-    'pine':(605,548,21,20), 'wall':(390,735,32,30),
-    'sword':(246,788,27,30), 'rock':(285,904,16,9)
+    'far':(0,205,299,24,22), 'peaks':(0,362,144,30,21),
+    'waterfall_cliff':(0,501,278,29,40), 'main_falls':(0,599,212,20,12),
+    'left_falls':(0,264,345,12,18),
+    'upper':(1,357,352,32,17), 'upper_pine':(1,300,387,15,14),
+    'peak_face':(1,315,475,23,33), 'peak_foot':(1,283,601,16,26),
+    'pavilion':(2,451,626,44,40), 'eave':(2,422,618,20,13),
+    'pine':(2,599,548,13,15), 'wall':(2,390,735,32,30),
+    'lower_wall':(2,377,838,22,20),
+    'sword':(3,246,788,23,23), 'rock':(3,300,913,23,15),
+    'front_pine':(3,172,681,21,21)
 }
+LIMITS={'x':[(1.5,1.7),(3.1,3.4),(4.7,5.0)],
+        'y':[(.7,.9),(1.4,1.6),(2.1,2.4)]}
 
 
 def fitpeak(row,i):
@@ -19,31 +26,44 @@ def fitpeak(row,i):
     return (right-left)/max(1.e-8,2*(2*center-left-right))
 
 
-def compare(a,b,fit=.94):
+def match(img,search,dx,dy):
+    score=cv.matchTemplate(search,img,cv.TM_CCOEFF_NORMED)
+    _,peak,_,(u,v)=cv.minMaxLoc(score)
+    assert peak>.90 and 0<u<score.shape[1]-1 and 0<v<score.shape[0]-1,(peak,u,v)
+    return [round(u+fitpeak(score[v],u)-dx,3),
+            round(v+fitpeak(score[:,u],v)-dy,3),round(peak,5)]
+
+
+def box(point,W,H,fit,axis=None):
+    layer,x,y,r,s=point
+    x,y=round((.5+(x-368)/582/fit)*W),round((.5+(y-640)/1280/fit)*H)
+    # Center the template on the subject in the FIRST extreme. The search
+    # in the second image covers both directions, including no motion.
+    if axis=='x':x-=round(W*(.016*layer if fit==.90 else .03*(layer==3)))
+    if axis=='y':y-=round(H*(.0075*layer if fit==.90 else .017*(layer==3)))
+    return x,y,round(r*W/582),round(s*H/1280)
+
+
+def compare(a,b,fit=.90,axis=None):
     H,W=a.shape[:2]
     assert a.shape==b.shape
+    a,b=[cv.cvtColor(f,cv.COLOR_BGR2GRAY) for f in (a,b)]
     out={}
-    for name,(x,y,r,s) in LANDMARKS.items():
-        x,y=round((.5+(x-368)/582/fit)*W),round((.5+(y-640)/1280/fit)*H)
-        r,s=round(r*W/582),round(s*H/1280)
-        dx,dy=round(W*.066),round(H*.041)
-        # The right pine's search window extends past the edge of the frame.
+    for name,point in LANDMARKS.items():
+        x,y,r,s=box(point,W,H,fit,axis)
+        dx,dy=round(W*.112),round(H*.055)
         x0,y0=max(0,x-r-dx),max(0,y-s-dy)
-        boxes=[a[y-s:y+s,x-r:x+r],b[y0:y+s+dy,x0:x+r+dx]]
-        img,search=[cv.cvtColor(p,cv.COLOR_BGR2GRAY) for p in boxes]
-        score=cv.matchTemplate(search,img,cv.TM_CCOEFF_NORMED)
-        _,peak,_,(u,v)=cv.minMaxLoc(score)
-        assert peak>.90 and 0<u<score.shape[1]-1 and 0<v<score.shape[0]-1,(name,peak,u,v)
-        out[name]=[round(x0+u+fitpeak(score[v],u)-(x-r),3),
-                   round(y0+v+fitpeak(score[:,u],v)-(y-s),3),round(peak,5)]
+        out[name]=match(a[y-s:y+s,x-r:x+r],b[y0:y+s+dy,x0:x+r+dx],x-r-x0,y-s-y0)
     return out
 
 
-def measure_pair(a,b,axis):
-    matches=compare(a,b)
+def measure_pair(a,b,axis,fit=.90):
+    matches=compare(a,b,fit,axis)
     j='xy'.index(axis)
     span=a.shape[1-j]
-    px={k:round((v[j]-matches['pavilion'][j])/2,4) for k,v in matches.items()}
+    # Absolute screen coordinates: subtracting a drifting reference would
+    # hide a camera pan. Only halve the travel between the two extremes.
+    px={k:v[j]/2 for k,v in matches.items()}
     return dict(matches=matches,one_side_px=px,
                 percent={k:round(v*100/span,4) for k,v in px.items()})
 
@@ -51,40 +71,57 @@ def measure_pair(a,b,axis):
 def validate(table):
     for axis,result in table.items():
         raw,p=result['matches'],result['percent']
-        for fixed in ('pavilion','eave','wall','pine'):
-            assert max(map(abs,raw[fixed][:2]))<.5,(axis,fixed,raw[fixed])
-        assert np.max(np.abs(np.subtract(raw['sword'][:2],raw['rock'][:2])))<1
-        lo,hi,gap=(2.4,3.0,.4) if axis=='x' else (1.5,1.9,.25)
-        for far in ('far','peaks'):
-            assert lo<=-p[far]<=hi,(axis,far,p)
-            steps=[p[far],p['waterfall_cliff'],p['upper'],p['pavilion']]
-            assert np.min(np.diff(steps))>=gap,(axis,steps)
-        assert p['sword']>0 and (axis!='x' or 2.8<=p['sword']<=3.2),p
+        for name,(layer,*_) in LANDMARKS.items():
+            if layer==0:
+                assert max(map(abs,raw[name][:2]))<.5,(axis,name,raw[name])
+            else:
+                lo,hi=LIMITS[axis][layer-1]
+                assert lo<=p[name]<=hi,(axis,name,p[name])
+        assert 0<p['upper']<p['pavilion']<p['sword']
+        for layer in (1,2,3):
+            group=[raw[name][:2] for name,pt in LANDMARKS.items() if pt[0]==layer]
+            assert np.max(np.ptp(group,axis=0))<1,(axis,layer,group)
 
 
-def video(path):
-    # Opposing orbit positions 72 frames apart have identical cloth motion.
+def video(path,fit=.90):
+    # Frames i and i+72 show the same water phase at opposite camera angles.
     ids=[54,126,90,18]
     frames={}
+    fixed={k:v for k,v in LANDMARKS.items() if v[0]==0}
+    fixed['main_water']=(0,607,341,16,22)
+    fixed['left_water']=(0,260,385,10,20)
+    tiles={name:[] for name in fixed}
+    worst={name:0. for name in fixed}
     v=cv.VideoCapture(str(path))
     for i in range(144):
         ok,im=v.read()
         assert ok and im.shape==(3168,1440,3)
         if i in ids:frames[i]=im
+        if fit==.90:
+            for name,point in fixed.items():
+                x,y,r,s=box(point,1440,3168,fit)
+                tile=cv.cvtColor(im[y-s-5:y+s+5,x-r-5:x+r+5],cv.COLOR_BGR2GRAY)
+                if i<72:
+                    tiles[name].append(tile[5:-5,5:-5].copy())
+                else:
+                    dx,dy,_=match(tiles[name][i-72],tile,5,5)
+                    worst[name]=max(worst[name],abs(dx),abs(dy))
+                    assert worst[name]<.5,(name,i,dx,dy)
     v.release()
     table={}
     for j,axis in enumerate(('x','y')):
         pair=ids[2*j:2*j+2]
-        result=measure_pair(frames[pair[0]],frames[pair[1]],axis)
+        result=measure_pair(frames[pair[0]],frames[pair[1]],axis,fit)
         result['frames']=pair
         table[axis]=result
+    if fit==.90:print('72 phase pairs, maximum absolute drift (px)',worst)
     return table
 
 
 if __name__=='__main__':
     root=Path(__file__).resolve().parents[1]
     if len(sys.argv)>1:
-        print('Previous 01',json.dumps(video(Path(sys.argv[1])),indent=2))
+        print('Previous 01',json.dumps(video(Path(sys.argv[1]),fit=.94),indent=2))
     current=video(next((root/'成品').glob('01_*.mp4')))
     print('Current 01',json.dumps(current,indent=2))
     validate(current)

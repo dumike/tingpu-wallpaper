@@ -15,7 +15,7 @@ final class Painting {
     private final EGLContext context;
     private final EGLSurface window;
     private final FloatBuffer vertices;
-    private final int[] textures=new int[6];
+    private final int[] textures=new int[7];
     private final float[] matrix=new float[16];
     final SurfaceTexture stream;
     final Surface output;
@@ -29,23 +29,25 @@ final class Painting {
     private static final String FRAG =
         "#extension GL_OES_EGL_image_external : require\n"+
         "precision highp float; varying vec2 uv; uniform samplerExternalOES film;"+
-        "uniform sampler2D depthMap, poster, matte, mist, valley; uniform mat4 transform;"+
+        "uniform sampler2D depthMap, poster, matte, mist, valley, horizon; uniform mat4 transform;"+
         "uniform vec2 tilt,fit; uniform bool video;"+
         "vec3 sampleFrame(vec2 p){"+
         "  vec2 st=(transform*vec4(p.x,1.-p.y,0.,1.)).xy;"+
         "  return video?texture2D(film,st).rgb:texture2D(poster,p).rgb;"+
         "}"+
-        "vec3 withoutFront(vec2 p){"+
-        "  return mix(sampleFrame(p),texture2D(mist,p).rgb,texture2D(matte,p).b);"+
-        "}"+
         "void main(){"+
-        // depthMap.r = rear motion, .g = pavilion/pines, .b = rear fill mask.
-        // Sample the replacement mask at the displaced position, not at uv.
-        "  vec2 layers=texture2D(depthMap,uv).rg;"+
-        "  vec2 nearUV=uv-tilt*fit*vec2(.0295,.017);"+
-        "  vec2 farUV=uv+tilt*fit*vec2(.0285,.0175)*layers.r;"+
-        "  vec3 back=mix(withoutFront(farUV),texture2D(valley,farUV).rgb,texture2D(depthMap,farUV).b);"+
-        "  vec3 scene=mix(back,withoutFront(uv),layers.g);"+
+        // Both waterfalls use the fixed video UV. Mask, fill and video of
+        // each moving layer share their own translated coordinates.
+        "  vec2 stepUV=tilt*fit;"+
+        "  vec2 peakUV=uv-stepUV*vec2(.016,.008);"+
+        "  vec2 midUV=uv-stepUV*vec2(.0325,.015);"+
+        "  vec2 nearUV=uv-stepUV*vec2(.0485,.0225);"+
+        "  vec3 scene=mix(sampleFrame(uv),texture2D(horizon,uv).rgb,texture2D(depthMap,uv).a);"+
+        "  vec2 peak=texture2D(depthMap,peakUV).rb;"+
+        "  vec3 rock=mix(sampleFrame(peakUV),texture2D(valley,peakUV).rgb,peak.y);"+
+        "  scene=mix(scene,rock,peak.x);"+
+        "  vec3 house=mix(sampleFrame(midUV),texture2D(mist,midUV).rgb,texture2D(matte,midUV).b);"+
+        "  scene=mix(scene,house,texture2D(depthMap,midUV).g);"+
         "  vec3 front=sampleFrame(nearUV);"+
         "  vec2 key=texture2D(matte,nearUV).rg;"+
         "  float a=max(key.r,key.g*(1.-smoothstep(42./255.,125./255.,front.g)));"+
@@ -69,6 +71,8 @@ final class Painting {
         setTexture(GL_TEXTURE_2D,textures[unit],unit);
         BitmapFactory.Options opts=new BitmapFactory.Options();
         opts.inScaled=false;
+        // depth.png stores four independent masks, including the alpha byte.
+        opts.inPremultiplied=false;
         opts.inPreferredConfig=Bitmap.Config.ARGB_8888;
         Bitmap img=BitmapFactory.decodeResource(app.getResources(),res,opts);
         GLUtils.texImage2D(GL_TEXTURE_2D,0,img,0);
@@ -99,7 +103,7 @@ final class Painting {
         glGenTextures(textures.length,textures,0);
         bitmap(app,R.drawable.depth,1);bitmap(app,R.drawable.still,2);
         bitmap(app,R.drawable.matte,3);bitmap(app,R.drawable.mist,4);
-        bitmap(app,R.drawable.valley,5);
+        bitmap(app,R.drawable.valley,5);bitmap(app,R.drawable.horizon,6);
         setTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textures[0],0);
         stream=new SurfaceTexture(textures[0]);
         stream.setDefaultBufferSize(1440,3168);
@@ -110,6 +114,7 @@ final class Painting {
         glUniform1i(glGetUniformLocation(program,"matte"),3);
         glUniform1i(glGetUniformLocation(program,"mist"),4);
         glUniform1i(glGetUniformLocation(program,"valley"),5);
+        glUniform1i(glGetUniformLocation(program,"horizon"),6);
         uVideo=glGetUniformLocation(program,"video");
         uTilt=glGetUniformLocation(program,"tilt");
         uFit=glGetUniformLocation(program,"fit");
@@ -132,8 +137,8 @@ final class Painting {
         }
         float ratio=(w*3168f)/(h*1440f);
         // Fixed framing even at zero intensity. At maximum excursion the
-        // nearest UV is .03 - .94 * .0295 > .0022 from the edge.
-        float scale=.94f;
+        // nearest UV is .05 - .90 * .0485 = .00635 from the edge.
+        float scale=.90f;
         glUniform2f(uFit,scale*Math.min(1f,ratio),scale*Math.min(1f,1f/ratio));
         glUniform2f(uTilt,x,y);
         glUniform1i(uVideo,ready?1:0);

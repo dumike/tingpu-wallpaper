@@ -1,4 +1,4 @@
-"""Three independently sampled layers of the 03 loop. Coordinates below are on its 720x1280 grid."""
+"""Four independently sampled layers of the 03 loop. Coordinates below are on its 720x1280 grid."""
 from pathlib import Path
 import subprocess
 import cv2 as cv
@@ -6,11 +6,13 @@ import numpy as np
 
 ART = Path("制作文件/Android/art")
 SIZE = (1440, 3168)
-# build.ps1 already packages the Android res tree, including this new plate.
 VALLEY = ART.parent/'res/drawable-nodpi/valley.jpg'
-FIT = .94
-NEAR = np.float32([.0295, .017])
-FAR = np.float32([.0285, .0175])
+HORIZON = VALLEY.with_name('horizon.jpg')
+FIT = .90
+# One-sided travel as fractions of the viewport, measured from the fixed falls.
+PEAK = np.float32([.016, .008])
+MIDDLE = np.float32([.0325, .015])
+NEAR = np.float32([.0485, .0225])
 
 
 def frames(ff, path, count):
@@ -35,24 +37,46 @@ def byte(a):
     return np.rint(np.clip(a, 0, 1)*255).astype(np.uint8)
 
 
-def mountain_depth():
-    # Rear layer only. Maximum travel includes the visible ridges down to
-    # the left-hand valley, not just the blank sky. Put transitions in mist.
-    d = np.ones((1280, 720), np.float32)
-    def ridge(travel, points, sigma):
-        m = np.zeros_like(d)
-        cv.fillPoly(m, [np.int32(points)], 1.)
-        m = cv.GaussianBlur(m, (0,0), sigma)
-        np.minimum(d, 1-(1-travel)*ramp((m-.04)/.92), out=d)
-    # The right waterfall and its cliff move together, even behind the pine.
-    ridge(.745, [(385,214),(419,168),(470,125),(562,130),(620,119),(720,73),
-                 (720,1280),(0,1280),(0,412),(136,455),(262,428),(383,312)], 13)
-    # Keep the small cascade and projecting branches beside the upper
-    # pavilion on its plateau. Transition in the mist to their left.
-    ridge(.49, [(220,341),(257,302),(299,290),(400,297),(436,349),(444,455),
-                (424,548),(314,630),(216,723),(173,736),(190,535),
-                (195,455),(206,374)], 18)
-    return d
+def peak_mask(src):
+    # The crown, two ledges of pines and the lower left spur all belong to
+    # the same rock. Keep the narrow waterfall immediately to its left fixed.
+    g = src[:,:,1].astype(np.float32)
+    def zone(points, sigma=1.):
+        m = np.zeros_like(g)
+        cv.fillPoly(m, [np.int32(np.array(points)*3)], 1.)
+        return cv.GaussianBlur(m, (0,0), sigma)
+
+    roof = zone([(320,346),(338,345),(347,330),(380,330),(388,343),
+                 (399,345),(399,351),(384,359),(390,372),(337,375),
+                 (335,359),(321,353)])
+    roof *= 1-ramp((g-62)/51)
+    house = zone([(330,352),(339,349),(349,340),(372,340),(382,348),
+                  (392,350),(382,355),(380,363),(376,380),(342,380),
+                  (340,357),(332,355)])
+    # Preserve openings between needles. The waterfall is much brighter
+    # than the grey rock above it, so estimate the local background first.
+    pine = zone([(331,361),(346,367),(335,399),(311,421),(298,424),
+                 (272,420),(283,403),(275,396),(287,380),(309,369)], 3)
+    pine = np.maximum(pine,zone([(252,449),(273,431),(299,418),(302,461),
+                                  (270,482),(245,486),(242,468)], 3))
+    sky = np.clip(cv.dilate(g,np.ones((45,45),np.uint8)),102,186)
+    pine *= 1-ramp((g-.50*sky)/(.35*sky))
+    face = zone([(342,370),(390,359),(404,383),(405,445),(392,511),
+                 (342,583),(285,606),(262,567),(274,502),(271,477),
+                 (274,454),(283,438),(295,428),(301,400),(311,390),
+                 (321,385),(321,376)], 2)
+    # A misty saddle on the right blends into the much taller, fixed cliff.
+    shoulder = zone([(350,365),(396,359),(421,381),(457,470),(454,515),
+                     (419,561),(388,602),(377,654),(315,695),(255,678),
+                     (254,559),(285,528),(305,413)], 22)
+    foot = zone([(277,510),(350,529),(353,677),(327,727),(270,761),
+                 (222,746),(213,702),(221,660),(246,635),(255,597),
+                 (255,551)], 10)
+    trees = zone([(230,536),(245,520),(284,514),(283,579),(245,576),
+                  (231,555)],4)*(1-ramp((g-62)/50))
+    y = np.arange(len(g),dtype=np.float32)[:,None]/3
+    foot *= 1-ramp((y-675)/87)
+    return np.maximum.reduce([roof,house,pine,face,shoulder,foot,trees])
 
 
 def middle_mask(src):
@@ -100,6 +124,7 @@ def middle_mask(src):
     wall = ink([(375,690),(417,686),(433,871),(400,906),(351,917),
                 (295,878),(302,824),(291,784),(309,766),(320,743),
                 (344,735),(341,716),(366,713)], 91,162, 7)
+    wall *= 1-ramp((y-842)/65)
     branches = ink([(305,714),(315,693),(362,674),(385,680),(393,723),
                     (346,729),(318,718)],79,154,5)
     maple = ink([(268,790),(288,756),(339,747),(347,804),(284,813)],
@@ -201,32 +226,70 @@ def guard(mask):
     return cv.GaussianBlur(np.minimum(1,m*8), (0,0), 3)
 
 
+def removal(mask, feather):
+    # Cover ink outside the hard matte, feathering only the replacement.
+    dist = cv.distanceTransform((mask<.11).astype(np.uint8),cv.DIST_L2,5)
+    return 1-ramp((dist-5)/feather)
+
+
+def horizon_plate(src, occluders):
+    # Continue the shaded ridge and the spray across the gap behind the
+    # upper pavilion. Both texture samples come from unoccluded areas of 03.
+    horizon = valley_plate(src,occluders)
+    image = cv.resize(src,(720,1280),interpolation=cv.INTER_AREA).astype(np.float32)
+    y,x = np.indices((430,311),np.float32)
+    cloud = image[224:366,38:204]
+    grain = cv.resize(cloud-cv.GaussianBlur(cloud,(0,0),8),(311,430))
+    shoulder = image[201:353,420:526]
+    rock = cv.resize(shoulder-cv.GaussianBlur(shoulder,(0,0),6),(311,430))
+    weight = ramp((x-64)/93)*ramp((285-y)/124)
+    detail = grain*.8+rock*(.62*weight[:,:,None])
+    patch = horizon[300:730,194:505]
+    fade = ramp(x/30)*ramp((310-x)/30)*ramp(y/27)*ramp((429-y)/48)
+    patch[:] = np.clip(patch+np.clip(detail,-18,18)*fade[:,:,None],0,255)
+    # Continue the bright left waterfall behind the needles. Stop sampling
+    # before the first branch, even at the bottom of the reconstructed strip.
+    y,x = np.indices((83,55),np.float32)
+    curtain = cv.remap(image,np.minimum(x+236+y*.111,275),375+y*.516,cv.INTER_LINEAR)
+    weight = ramp(y/18)*ramp((79-y)/36)*ramp((x-2)/11)*ramp((48-x)/14)
+    patch = horizon[402:485,236:291]
+    patch[:] = cv.blendLinear(patch.astype(np.float32),curtain,1-weight,weight)
+    return horizon
+
+
 def prepare(src, crop, save):
-    depth = mountain_depth()
     fixed, moving = silhouettes(src)
     a = alpha(src[:,:,1], fixed, moving)
     cover = guard(np.maximum(fixed,moving))
     plate = cloud_plate(src, cv.dilate(a, np.ones((11,11),np.uint8)))
     middle = middle_mask(src)
-    # Clear the roof and the pines from the rear image too. Never leave
-    # either silhouette baked into a layer that moves behind it.
-    # Feather only outside the opaque occluder. Blurring the cutout itself
-    # leaves a second roof or a dark pine silhouette in the displaced water.
-    dist = cv.distanceTransform((middle<.11).astype(np.uint8),cv.DIST_L2,5)
-    hidden = 1-ramp((dist-5)/51)
-    valley = valley_plate(src,np.maximum(a,middle))
-    zero = FAR[0]/(FAR[0]+NEAR[0])
-    ref = zero*(1-cv.resize(depth,(2160,3840))*(1-middle))
-    ref = ref*(1-a)+a
+    peak = peak_mask(src)
+    # Each lower layer must be free of every silhouette in front of it.
+    # Use live video outside the disocclusion zones, including both falls.
+    # AAPT2 zeros RGB at fully transparent pixels. The fill must cover even
+    # the faintest tips of both cutouts so those mask bytes survive packing.
+    hidden = np.maximum.reduce([middle,removal(middle,42),cover])
+    cleared = np.maximum.reduce([peak,removal(peak,15),hidden])
+    # Close narrow strips of original rock left between adjacent cutouts in
+    # the lower fog. Keep the live water intact above the pavilion roof.
+    fog = cleared[3*550:]
+    closed = cv.morphologyEx(fog,cv.MORPH_CLOSE,np.ones((115,115),np.uint8))
+    fade = ramp(np.arange(len(fog),dtype=np.float32)[:,None]/108)
+    fog += fade*np.maximum(0,cv.GaussianBlur(closed,(0,0),9)-fog)
+    occlusion = np.maximum(a,middle)
+    valley = valley_plate(src,occlusion)
+    horizon = horizon_plate(src,np.maximum(occlusion,peak))
+    ref = peak*(PEAK[0]/NEAR[0])
+    ref += (MIDDLE[0]/NEAR[0]-ref)*middle
+    ref += (1-ref)*a
     save(Path('制作文件/depth_source.png'), byte(cv.resize(ref,(720,1280),interpolation=cv.INTER_AREA)))
     save(Path('制作文件/FindX8Ultra_depth.png'), byte(crop(ref)))
-    # RGB in matte = static front, moving key, front removal.
-    # RGB in depth = rear travel, middle opacity, middle removal.
+    # OpenCV writes BGR(A). matte RGB: fixed, moving key, front removal.
+    # depth RGBA: peak, middle, peak fill, background fill (straight alpha).
     save(ART/'matte.png',cv.merge([crop(byte(m)) for m in (cover,moving,fixed)]))
-    save(ART/'depth.png',cv.merge([crop(byte(hidden)),crop(byte(middle)),
-                                   byte(cv.resize(depth[:,77:659], SIZE))]))
+    save(ART/'depth.png',cv.merge([crop(byte(m)) for m in (hidden,middle,peak,cleared)]))
     VALLEY.parent.mkdir(parents=True,exist_ok=True)
-    for path, image in [(ART/'mist.jpg',plate),(VALLEY,valley)]:
+    for path,image in [(ART/'mist.jpg',plate),(VALLEY,valley),(HORIZON,horizon)]:
         save(path,cv.resize(image[:,77:659],(720,1584),interpolation=cv.INTER_CUBIC),
              [cv.IMWRITE_JPEG_QUALITY,96])
 
@@ -235,31 +298,28 @@ def renderer():
     def read(path):
         img = cv.imdecode(np.frombuffer(path.read_bytes(),np.uint8),cv.IMREAD_UNCHANGED)
         return cv.resize(img, SIZE)
-    plate, valley = read(ART/'mist.jpg'), read(VALLEY)
+    plate, valley, horizon = read(ART/'mist.jpg'), read(VALLEY), read(HORIZON)
     cover,moving,fixed = cv.split(read(ART/'matte.png').astype(np.float32)/255)
-    hidden,mid,travel = cv.split(read(ART/'depth.png').astype(np.float32)/255)
+    hidden,mid,peak,cleared = cv.split(read(ART/'depth.png').astype(np.float32)/255)
     w,h = SIZE
     yy,xx = np.indices((h,w),np.float32)
     x = (xx+.5-w/2)*FIT+w/2-.5
     y = (yy+.5-h/2)*FIT+h/2-.5
-    z = cv.remap(travel,x,y,cv.INTER_LINEAR)
-    opacity = cv.remap(mid,x,y,cv.INTER_LINEAR)
     def render(frame,tx,ty):
-        motion = np.float32(SIZE)*FIT*(tx,ty)
-        dx,dy = np.float32(NEAR*motion)
-        sx,sy = np.float32(FAR*motion)
-        fx,fy = x-dx,y-dy
-        bx,by = x+sx*z,y+sy*z
-        for coord,limit in [(fx,w),(fy,h),(bx,w),(by,h)]:
-            assert coord.min()>=2 and coord.max()<=limit-3
-        # Three samples. Middle uses the unshifted camera, never a displaced
-        # depth lookup. Fill each occlusion before moving the layer behind it.
-        clean = cv.blendLinear(frame,plate,1-cover,cover)
-        rear = cv.blendLinear(clean,valley,1-hidden,hidden)
-        bg = cv.remap(rear,bx,by,cv.INTER_CUBIC)
-        middle = cv.remap(clean,x,y,cv.INTER_CUBIC)
-        scene = cv.blendLinear(bg,middle,1-opacity,opacity)
-        fg = cv.remap(frame,fx,fy,cv.INTER_CUBIC)
-        a = cv.remap(alpha(frame[:,:,1],fixed,moving),fx,fy,cv.INTER_LINEAR)
-        return cv.blendLinear(scene,fg,1-a,a)
+        motion = np.float32(SIZE)*FIT*np.float32([tx,ty])
+        # The camera never pans the base video. Move both color and opacity
+        # of each rigid cutout by exactly the same offset, back to front.
+        base = cv.blendLinear(frame,horizon,1-cleared,cleared)
+        scene = cv.remap(base,x,y,cv.INTER_CUBIC)
+        for travel,mask,fill,remove in [(PEAK,peak,valley,hidden),
+                                         (MIDDLE,mid,plate,cover),
+                                         (NEAR,alpha(frame[:,:,1],fixed,moving),None,None)]:
+            dx,dy = travel*motion
+            u,v = x-dx,y-dy
+            assert u.min()>=2 and u.max()<=w-3 and v.min()>=2 and v.max()<=h-3
+            layer = frame if fill is None else cv.blendLinear(frame,fill,1-remove,remove)
+            rgb = cv.remap(layer,u,v,cv.INTER_CUBIC)
+            opacity = cv.remap(mask,u,v,cv.INTER_LINEAR)
+            scene = cv.blendLinear(scene,rgb,1-opacity,opacity)
+        return scene
     return render
